@@ -84,7 +84,7 @@ jobs:
                 "type": "v2rayGeoIPDat",
                 "action": "output",
                 "args": {
-                  "outputDir": "../../dist",
+                  "outputDir": "../dist",
                   "outputName": "jp-geoip.dat",
                   "wantedList": ["jp"],
                   "onlyIPType": "ipv4"
