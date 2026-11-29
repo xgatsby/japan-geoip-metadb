@@ -120,13 +120,13 @@ jobs:
             db, err := maxminddb.Open(os.Args[1]); if err != nil { panic(err) }; defer db.Close()
             if db.Metadata.DatabaseType != "Meta-geoip0" { panic("unexpected MMDB DatabaseType: " + db.Metadata.DatabaseType) }
             if db.Metadata.IPVersion != 6 { panic(fmt.Sprintf("unexpected MMDB IPVersion: %d", db.Metadata.IPVersion)) }
-            var jp any
+            var jp string
             if err := db.Lookup(net.ParseIP("210.130.1.1"), &jp); err != nil { panic(err) }
-            if jp == nil { panic("Japan sample address has no record") }
-            var outside any
+            if jp != "jp" { panic("Japan sample lookup did not return jp: " + jp) }
+            var outside string
             if err := db.Lookup(net.ParseIP("1.1.1.1"), &outside); err != nil { panic(err) }
-            if outside != nil { panic("non-Japan sample unexpectedly matched") }
-            fmt.Printf("MMDB valid: type=%s ip_version=%d\n", db.Metadata.DatabaseType, db.Metadata.IPVersion)
+            if outside != "" { panic("non-Japan sample unexpectedly matched: " + outside) }
+            fmt.Printf("MMDB valid: type=%s ip_version=%d japan_sample=%s\n", db.Metadata.DatabaseType, db.Metadata.IPVersion, jp)
           }
           GO
           cd work
@@ -135,7 +135,7 @@ jobs:
           go run validate.go ../dist/jp-geoip.metadb
           cd ..
           test "$(wc -c < dist/jp-geoip.metadb)" -gt 1024
-          sha256sum dist/jp-geoip.metadb > dist/jp-geoip.metadb.sha256
+          (cd dist && sha256sum jp-geoip.metadb > jp-geoip.metadb.sha256)
           echo "CIDR_SOURCE_COUNT=$(cat work/source-count.txt)" >> "$GITHUB_ENV"
 
       - name: Publish validated database
