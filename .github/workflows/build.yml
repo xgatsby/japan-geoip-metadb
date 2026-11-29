@@ -1,0 +1,138 @@
+name: Build Japan GeoIP MetaDB
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build.yml"
+      - "README.md"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: japan-geoip-metadb
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout output repository
+        uses: actions/checkout@v4
+
+      - name: Install Go and Python
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch Japan consensus source
+        run: |
+          set -euo pipefail
+          mkdir -p work dist
+          curl --fail --location --retry 3 \
+            https://raw.githubusercontent.com/xgatsby/japan-geoip-consensus/main/jp_ipv4_consensus.txt \
+            -o work/jp_ipv4_consensus.txt
+          test -s work/jp_ipv4_consensus.txt
+
+      - name: Validate source CIDRs
+        run: |
+          python3 - <<'PY'
+          import ipaddress
+          from pathlib import Path
+          p = Path("work/jp_ipv4_consensus.txt")
+          rows = [x.strip() for x in p.read_text().splitlines()
+                  if x.strip() and not x.lstrip().startswith("#")]
+          nets = [ipaddress.ip_network(x, strict=True) for x in rows]
+          if not 10000 <= len(nets) <= 20000:
+              raise SystemExit(f"CIDR count outside guardrail: {len(nets)}")
+          if any(n.version != 4 for n in nets):
+              raise SystemExit("IPv6 entry found in IPv4 source")
+          if len(set(nets)) != len(nets):
+              raise SystemExit("Duplicate CIDRs found")
+          ordered = sorted(nets, key=lambda n: (int(n.network_address), n.prefixlen))
+          for a, b in zip(ordered, ordered[1:]):
+              if a.overlaps(b):
+                  raise SystemExit(f"Overlapping CIDRs: {a} / {b}")
+          Path("work/source-count.txt").write_text(str(len(nets)) + "\n")
+          print(f"Validated {len(nets)} unique, non-overlapping IPv4 CIDRs")
+          PY
+
+      - name: Build V2Ray GeoIP dat from only JP CIDRs
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/v2fly/geoip.git work/v2fly-geoip
+          cd work/v2fly-geoip
+          cat > config.json <<'JSON'
+          {
+            "input": [
+              {
+                "type": "text",
+                "action": "add",
+                "args": {
+                  "name": "jp",
+                  "uri": "../jp_ipv4_consensus.txt",
+                  "onlyIPType": "ipv4"
+                }
+              }
+            ],
+            "output": [
+              {
+                "type": "v2rayGeoIPDat",
+                "action": "output",
+                "args": {
+                  "outputDir": "../../dist",
+                  "outputName": "jp-geoip.dat",
+                  "wantedList": ["jp"],
+                  "onlyIPType": "ipv4"
+                }
+              }
+            ]
+          }
+          JSON
+          cp ../jp_ipv4_consensus.txt .
+          go run . -c config.json
+          test -s ../../dist/jp-geoip.dat
+
+      - name: Convert V2Ray dat to MetaCubeX MetaDB
+        run: |
+          set -euo pipefail
+          go install -trimpath github.com/metacubex/geo/cmd/geo@master
+          "$(go env GOPATH)/bin/geo" convert ip -i v2ray -o meta -f dist/jp-geoip.metadb dist/jp-geoip.dat
+          test -s dist/jp-geoip.metadb
+
+      - name: Validate output format and lookups
+        run: |
+          set -euo pipefail
+          mkdir -p work/geodb
+          cp dist/jp-geoip.metadb work/geodb/
+          GEO="$(go env GOPATH)/bin/geo"
+          "$GEO" look -D work/geodb 1.1.1.1
+          "$GEO" look -D work/geodb 8.8.8.8
+          "$GEO" look -D work/geodb 210.130.1.1
+          test "$(wc -c < dist/jp-geoip.metadb)" -gt 1024
+          sha256sum dist/jp-geoip.metadb > dist/jp-geoip.metadb.sha256
+          cat dist/jp-geoip.metadb.sha256
+          echo "CIDR_SOURCE_COUNT=$(cat work/source-count.txt)" >> "$GITHUB_ENV"
+
+      - name: Publish validated files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          install -m 0644 dist/jp-geoip.metadb ./jp-geoip.metadb
+          install -m 0644 dist/jp-geoip.metadb.sha256 ./jp-geoip.metadb.sha256
+          git add jp-geoip.metadb jp-geoip.metadb.sha256
+          if git diff --cached --quiet; then
+            echo "No output changes"
+          else
+            git commit -m "build: update Japan GeoIP MetaDB"
+            git push
+          fi
